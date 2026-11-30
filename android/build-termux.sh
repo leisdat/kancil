@@ -24,13 +24,13 @@ aapt2 link -o app-unsigned.apk \
 echo "== 3. javac =="
 find java gen -name '*.java' > sources.txt
 javac --release 8 -encoding UTF-8 -nowarn \
-  -cp "$ANDROID_JAR" \
+  -cp "$ANDROID_JAR:libs/androidx-webkit-subset.jar" \
   -d classes/ @sources.txt 2> javac.log || { echo "JAVAC FAILED:"; cat javac.log; exit 1; }
 grep -v "bootstrap\|deprecat" javac.log || true
 
 echo "== 4. d8 (via r8.jar) =="
 find classes -name '*.class' > classes.txt
-java -cp "$R8_JAR" com.android.tools.r8.D8 --lib "$ANDROID_JAR" --min-api 24 --output dex/ @classes.txt
+java -cp "$R8_JAR" com.android.tools.r8.D8 --lib "$ANDROID_JAR" --min-api 24 --output dex/ @classes.txt libs/androidx-webkit-subset.jar
 
 echo "== 5. add classes.dex =="
 python3 -c "

@@ -41,6 +41,9 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import androidx.webkit.UserAgentMetadata;
+import androidx.webkit.WebSettingsCompat;
+import androidx.webkit.WebViewFeature;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
@@ -387,6 +390,20 @@ public class MainActivity extends Activity {
         s.setJavaScriptCanOpenWindowsAutomatically(true);
         CookieManager.getInstance().setAcceptCookie(true);
         CookieManager.getInstance().setAcceptThirdPartyCookies(w, true);
+        if (stealth()) {
+            // OAuth fix: stop the WebView announcing the app package in
+            // the X-Requested-With header — Google rejects embedded
+            // WebViews for sign-in when this header leaks. Empty allow
+            // list = header sent to no origin. Mechanism ported from
+            // Mono Browser 1.11 (Apache-2.0), commit a272ade.
+            try {
+                if (WebViewFeature.isFeatureSupported(
+                        WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+                    WebSettingsCompat.setRequestedWithHeaderOriginAllowList(
+                            s, java.util.Collections.<String>emptySet());
+                }
+            } catch (Throwable ignored) {}
+        }
         w.setDownloadListener((url, userAgent, contentDisposition,
                                mimeType, contentLength) -> {
             try {
@@ -450,10 +467,102 @@ public class MainActivity extends Activity {
                    .replace("Android ", "");
         }
         if (stealth()) {
-            // drop the WebView tell ("Version/4.0") -> looks like real Chrome
-            ua = ua.replace("Version/4.0 ", "");
+            // Drop the WebView tells ("; wv" and "Version/x.y") -> the UA
+            // looks like real Chrome. Ported from Mono Browser 1.11
+            // (Apache-2.0), commit a272ade.
+            ua = sanitizeUa(ua);
         }
         s.setUserAgentString(ua);
+        if (stealth()) applyUaMetadata(s);
+    }
+
+    /** Mono 1.11 port (Apache-2.0): strip the WebView markers from a UA
+     * string — the "; wv" token and the "Version/x.y" token. Falls back
+     * to a stock Chrome UA if the result lost its Chrome token. */
+    private static String sanitizeUa(String ua) {
+        if (ua == null) return null;
+        String out = ua.replaceAll(";\\s*wv\\b", "")
+                       .replaceAll("\\bVersion/\\S+\\s*", "")
+                       .replaceAll("\\s{2,}", " ")
+                       .trim();
+        if (!out.contains("Chrome/")) {
+            out = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 "
+                    + "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile "
+                    + "Safari/537.36";
+        }
+        return out;
+    }
+
+    private static String chromeFullVersion(String ua) {
+        if (ua != null) {
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("Chrome/([0-9]+(?:\\.[0-9]+)*)").matcher(ua);
+            if (m.find()) return m.group(1);
+        }
+        return "131.0.0.0";
+    }
+
+    /** Client Hints (Sec-CH-UA*) that match real Chrome: without this the
+     * WebView still brands itself "Android WebView" in Sec-CH-UA even
+     * with a clean UA string. Mono 1.11 port (Apache-2.0). */
+    private void applyUaMetadata(WebSettings s) {
+        try {
+            if (!WebViewFeature.isFeatureSupported(
+                    WebViewFeature.USER_AGENT_METADATA)) return;
+            String full = chromeFullVersion(s.getUserAgentString());
+            String major = full.contains(".")
+                    ? full.substring(0, full.indexOf('.')) : full;
+            java.util.List<UserAgentMetadata.BrandVersion> brands =
+                    new java.util.ArrayList<>();
+            brands.add(new UserAgentMetadata.BrandVersion.Builder()
+                    .setBrand("Google Chrome").setMajorVersion(major)
+                    .setFullVersion(full).build());
+            brands.add(new UserAgentMetadata.BrandVersion.Builder()
+                    .setBrand("Chromium").setMajorVersion(major)
+                    .setFullVersion(full).build());
+            brands.add(new UserAgentMetadata.BrandVersion.Builder()
+                    .setBrand("Not_A Brand").setMajorVersion("24")
+                    .setFullVersion("24.0.0.0").build());
+            UserAgentMetadata md = new UserAgentMetadata.Builder()
+                    .setBrandVersionList(brands)
+                    .setFullVersion(full)
+                    .setPlatform(desktop() ? "Linux" : "Android")
+                    .setMobile(!desktop())
+                    .build();
+            WebSettingsCompat.setUserAgentMetadata(s, md);
+        } catch (Throwable ignored) {}
+    }
+
+    /** Identity/auth hosts whose requests must never be ad-blocked — a
+     * blocked subresource here breaks the whole sign-in flow. List
+     * mirrors Mono 1.11 (Apache-2.0). */
+    private static boolean isAuthHost(String url) {
+        if (url == null) return false;
+        String host = Uri.parse(url).getHost();
+        if (host == null) return false;
+        host = host.toLowerCase(java.util.Locale.US);
+        return host.equals("accounts.google.com")
+                || host.endsWith(".accounts.google.com")
+                || host.equals("accounts.youtube.com")
+                || host.equals("myaccount.google.com")
+                || host.equals("ogs.google.com")
+                || host.equals("login.microsoftonline.com")
+                || host.equals("login.live.com")
+                || host.equals("appleid.apple.com")
+                || host.endsWith(".auth0.com")
+                || host.endsWith(".okta.com");
+    }
+
+    /** URL looks like a sign-in / OAuth flow (popup + foreground rules). */
+    private static boolean isAuthUrl(String url) {
+        if (url == null) return false;
+        String u = url.toLowerCase(java.util.Locale.US);
+        return u.contains("accounts.google.")
+                || u.contains("/oauth")
+                || u.contains("/signin")
+                || u.contains("/login")
+                || u.contains("login.microsoftonline.")
+                || u.contains("appleid.apple.com");
     }
 
     private boolean isUiThread() {
@@ -1513,7 +1622,7 @@ public class MainActivity extends Activity {
                     tab.netlog.fail(e, "blocked:agent");
                     return emptyResponse();
                 }
-                if (adblock() && isAd(url)) {
+                if (adblock() && isAd(url) && !isAuthHost(url)) {
                     NetLog.Entry e = tab.netlog.add(r.getMethod(), url, null);
                     tab.netlog.fail(e, "blocked:adblock");
                     return emptyResponse();
@@ -1540,6 +1649,13 @@ public class MainActivity extends Activity {
                     ui.post(() -> closeTabUi(pid));
                     agentNote("popup iklan diblokir");
                     return;
+                }
+                // OAuth popup: bring it to the front so the human can
+                // complete the sign-in (Kancil's model: log in once in
+                // the app, the agent reuses the live session).
+                if (tab.popup && isAuthUrl(url) && tab != active) {
+                    final int aid = tab.id;
+                    ui.post(() -> activateTabUi(aid));
                 }
                 // Stealth first: patch the JS tells before page scripts run
                 // (best effort — the context may still be warming up).
@@ -1796,7 +1912,7 @@ public class MainActivity extends Activity {
                                           boolean isUserGesture,
                                           Message resultMsg) {
                 try {
-                    if (!isUserGesture) {
+                    if (!isUserGesture && !isAuthUrl(view.getUrl())) {
                         agentNote("popup diblokir");
                         return false;
                     }
